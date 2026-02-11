@@ -1,13 +1,13 @@
 package spotifylyrics
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -20,6 +20,45 @@ type secretCache struct {
 	ETag    string `json:"etag"`
 	Body    []byte `json:"body"`
 	SavedAt int64  `json:"savedAt"`
+}
+
+type secretDictEntry struct {
+	Version string
+	Encoded []int
+}
+
+func decodeSecretDictOrdered(body []byte) ([]secretDictEntry, error) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return nil, fmt.Errorf("secretDict.json: expected object")
+	}
+
+	var out []secretDictEntry
+	for dec.More() {
+		kTok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		k, ok := kTok.(string)
+		if !ok || k == "" {
+			return nil, fmt.Errorf("secretDict.json: invalid key")
+		}
+		var encoded []int
+		if err := dec.Decode(&encoded); err != nil {
+			return nil, err
+		}
+		out = append(out, secretDictEntry{Version: k, Encoded: encoded})
+	}
+
+	// Consume closing '}'
+	if _, err := dec.Token(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func readSecretCache(path string) (*secretCache, error) {
@@ -47,7 +86,7 @@ func writeSecretCache(path string, etag string, body []byte) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, b, 0o600)
+	return writeFileAtomic(path, b, 0o600)
 }
 
 func fetchLatestSecret(ctx context.Context, hc *http.Client, url string, cachePath string) (secret string, version string, _ error) {
@@ -95,42 +134,31 @@ func fetchLatestSecret(ctx context.Context, hc *http.Client, url string, cachePa
 		}
 	}
 
-	var dict secretDict
-	if err := json.Unmarshal(body, &dict); err != nil {
+	entries, err := decodeSecretDictOrdered(body)
+	if err != nil {
 		return "", "", fmt.Errorf("invalid secretDict.json: %w", err)
 	}
-	if len(dict) == 0 {
+	if len(entries) == 0 {
 		return "", "", fmt.Errorf("secretDict.json was empty")
 	}
 
-	latestV := -1
-	latestK := ""
-	for k := range dict {
-		v, err := strconv.Atoi(k)
-		if err != nil {
-			continue
-		}
-		if v > latestV {
-			latestV = v
-			latestK = k
-		}
+	// Upstream PHP uses array_key_last(json_decode(..., true)), which effectively
+	// selects the last key in the JSON object order.
+	latest := entries[len(entries)-1]
+	if latest.Version == "" {
+		return "", "", fmt.Errorf("secretDict.json: last key was empty")
 	}
-	if latestK == "" {
-		return "", "", fmt.Errorf("no numeric version keys found in secretDict.json")
-	}
-
-	orig := dict[latestK]
-	if len(orig) == 0 {
-		return "", "", fmt.Errorf("secret for version %s was empty", latestK)
+	if len(latest.Encoded) == 0 {
+		return "", "", fmt.Errorf("secret for version %s was empty", latest.Version)
 	}
 	// Match upstream PHP logic:
 	// - XOR-decode ints
 	// - then implode() them with "" separator, which produces a decimal string
 	//   (e.g., [65,66] => "6566"), not a byte string.
 	var bld strings.Builder
-	for i, ch := range orig {
-		decoded := ch ^ ((i%33)+9)
-		bld.WriteString(strconv.Itoa(decoded))
+	for i, ch := range latest.Encoded {
+		decoded := ch ^ ((i % 33) + 9)
+		bld.WriteString(fmt.Sprintf("%d", decoded))
 	}
-	return bld.String(), latestK, nil
+	return bld.String(), latest.Version, nil
 }

@@ -13,4 +13,3 @@ func TestGenerateTOTP_RFC6238Vector_6Digits(t *testing.T) {
 		t.Fatalf("got %q want %q", code, "287082")
 	}
 }
-

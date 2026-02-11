@@ -2,6 +2,7 @@ package spotifylyrics
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,16 +29,25 @@ var (
 type Client struct {
 	spdc string
 
-	hc *http.Client
+	hc                       *http.Client
+	insecureSpotifyTransport http.RoundTripper
 
-	tokenURL      string
-	lyricsBaseURL string
-	serverTimeURL string
-	secretDictURL string
+	tokenURL        string
+	lyricsBaseURL   string
+	serverTimeURL   string
+	secretDictURL   string
 	secretCachePath string
 
-	cachePath string
-	userAgent string
+	cachePath string // token cache path
+
+	lyricsCacheDir     string
+	lyricsCacheTTL     time.Duration
+	lyricsCacheEnabled bool
+
+	tokenTimeout       time.Duration
+	tokenUserAgent     string
+	lyricsUserAgent    string
+	insecureSpotifyTLS bool
 }
 
 type Option func(*Client)
@@ -54,8 +64,44 @@ func WithSecretCachePath(path string) Option {
 	return func(c *Client) { c.secretCachePath = path }
 }
 
+func WithLyricsCacheDir(dir string) Option {
+	return func(c *Client) { c.lyricsCacheDir = dir }
+}
+
+func WithLyricsCacheTTL(ttl time.Duration) Option {
+	return func(c *Client) { c.lyricsCacheTTL = ttl }
+}
+
+func WithLyricsCacheEnabled(enabled bool) Option {
+	return func(c *Client) { c.lyricsCacheEnabled = enabled }
+}
+
 func WithUserAgent(ua string) Option {
-	return func(c *Client) { c.userAgent = ua }
+	return func(c *Client) {
+		c.tokenUserAgent = ua
+		c.lyricsUserAgent = ua
+	}
+}
+
+// WithTokenUserAgent overrides the User-Agent for token-related calls.
+func WithTokenUserAgent(ua string) Option {
+	return func(c *Client) { c.tokenUserAgent = ua }
+}
+
+// WithLyricsUserAgent overrides the User-Agent for lyrics calls.
+func WithLyricsUserAgent(ua string) Option {
+	return func(c *Client) { c.lyricsUserAgent = ua }
+}
+
+// WithTokenTimeout sets the HTTP client timeout for token-related calls.
+func WithTokenTimeout(d time.Duration) Option {
+	return func(c *Client) { c.tokenTimeout = d }
+}
+
+// WithInsecureSpotifyTLS disables TLS verification for Spotify endpoints
+// (server-time/token/lyrics) to match upstream behavior for some calls.
+func WithInsecureSpotifyTLS(enabled bool) Option {
+	return func(c *Client) { c.insecureSpotifyTLS = enabled }
 }
 
 // New creates a Spotify lyrics client. The sp_dc value is required; pass it in
@@ -65,22 +111,40 @@ func New(spdc string, opts ...Option) (*Client, error) {
 	if spdc == "" {
 		return nil, &Error{Message: "SP_DC is required"}
 	}
+	cacheDir := defaultCacheDir()
 	c := &Client{
-		spdc:          spdc,
-		hc:            &http.Client{Timeout: 30 * time.Second},
-		tokenURL:      defaultTokenURL,
-		lyricsBaseURL: defaultLyricsBaseURL,
-		serverTimeURL: defaultServerTimeURL,
-		secretDictURL: defaultSecretDictURL,
-		secretCachePath: filepath.Join(os.TempDir(), "spot_secretDict_cache.json"),
-		cachePath:     filepath.Join(os.TempDir(), "spotify_token.json"),
-		userAgent:     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+		spdc:               spdc,
+		hc:                 &http.Client{Timeout: 30 * time.Second},
+		tokenURL:           defaultTokenURL,
+		lyricsBaseURL:      defaultLyricsBaseURL,
+		serverTimeURL:      defaultServerTimeURL,
+		secretDictURL:      defaultSecretDictURL,
+		secretCachePath:    filepath.Join(cacheDir, "secretDict_cache.json"),
+		cachePath:          filepath.Join(cacheDir, "token.json"),
+		lyricsCacheDir:     filepath.Join(cacheDir, "lyrics"),
+		lyricsCacheTTL:     7 * 24 * time.Hour,
+		lyricsCacheEnabled: true,
+		// Upstream uses different UA strings per request.
+		tokenTimeout:       600 * time.Second,
+		tokenUserAgent:     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+		lyricsUserAgent:    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/101.0.0.0 Safari/537.36",
+		insecureSpotifyTLS: false,
 	}
 	for _, opt := range opts {
 		opt(c)
 	}
 	if c.hc == nil {
 		return nil, &Error{Message: "http client is nil"}
+	}
+	if strings.TrimSpace(c.tokenUserAgent) == "" || strings.TrimSpace(c.lyricsUserAgent) == "" {
+		return nil, &Error{Message: "user agent is empty"}
+	}
+	if c.tokenTimeout <= 0 {
+		return nil, &Error{Message: "token timeout must be > 0"}
+	}
+	// Precompute transport so Client use is race-free if called from multiple goroutines.
+	if c.insecureSpotifyTLS {
+		_ = c.spotifyTransport(true)
 	}
 	return c, nil
 }
@@ -111,12 +175,59 @@ func TrackIDFromURL(s string) (string, error) {
 	return "", fmt.Errorf("could not extract track id")
 }
 
+func (c *Client) spotifyTransport(insecure bool) http.RoundTripper {
+	if !insecure {
+		if c.hc.Transport != nil {
+			return c.hc.Transport
+		}
+		return http.DefaultTransport
+	}
+
+	if c.insecureSpotifyTransport != nil {
+		return c.insecureSpotifyTransport
+	}
+
+	// Clone a base transport (prefer the configured client transport).
+	var base *http.Transport
+	if t, ok := c.hc.Transport.(*http.Transport); ok && t != nil {
+		base = t.Clone()
+	} else if t, ok := http.DefaultTransport.(*http.Transport); ok && t != nil {
+		base = t.Clone()
+	} else {
+		base = (&http.Transport{}).Clone()
+	}
+
+	tlsCfg := base.TLSClientConfig
+	if tlsCfg != nil {
+		tlsCfg = tlsCfg.Clone()
+	} else {
+		tlsCfg = &tls.Config{}
+	}
+	tlsCfg.InsecureSkipVerify = true
+	base.TLSClientConfig = tlsCfg
+
+	c.insecureSpotifyTransport = base
+	return c.insecureSpotifyTransport
+}
+
+func (c *Client) spotifyHTTPClient(timeout time.Duration, insecure bool) *http.Client {
+	return &http.Client{
+		Transport:     c.spotifyTransport(insecure),
+		CheckRedirect: c.hc.CheckRedirect,
+		Jar:           c.hc.Jar,
+		Timeout:       timeout,
+	}
+}
+
 func (c *Client) getServerTimeSeconds(ctx context.Context) (int64, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.serverTimeURL, nil)
 	if err != nil {
 		return 0, err
 	}
-	resp, err := c.hc.Do(req)
+	req.Header.Set("User-Agent", c.tokenUserAgent)
+
+	hc := c.spotifyHTTPClient(c.tokenTimeout, c.insecureSpotifyTLS)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return 0, err
 	}
@@ -167,10 +278,11 @@ func (c *Client) fetchToken(ctx context.Context) (*TokenResponse, error) {
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", c.userAgent)
+	req.Header.Set("User-Agent", c.tokenUserAgent)
 	req.Header.Set("Cookie", "sp_dc="+c.spdc)
 
-	resp, err := c.hc.Do(req)
+	hc := c.spotifyHTTPClient(c.tokenTimeout, c.insecureSpotifyTLS)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -195,7 +307,7 @@ func (c *Client) fetchToken(ctx context.Context) (*TokenResponse, error) {
 	}
 
 	// Cache the raw JSON so future schema additions don't break us.
-	if err := os.WriteFile(c.cachePath, body, 0o600); err != nil {
+	if err := writeFileAtomic(c.cachePath, body, 0o600); err != nil {
 		return nil, fmt.Errorf("failed to write token cache: %w", err)
 	}
 	return &tr, nil
@@ -235,6 +347,13 @@ func (c *Client) GetLyrics(ctx context.Context, trackID string) (*LyricsResponse
 	if trackID == "" {
 		return nil, &Error{Message: "track id is required"}
 	}
+
+	if c.lyricsCacheEnabled {
+		if lr, ok := readLyricsCache(c.lyricsCacheDir, trackID, c.lyricsCacheTTL); ok {
+			return lr, nil
+		}
+	}
+
 	tr, err := c.EnsureToken(ctx)
 	if err != nil {
 		return nil, err
@@ -245,11 +364,12 @@ func (c *Client) GetLyrics(ctx context.Context, trackID string) (*LyricsResponse
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", c.userAgent)
+	req.Header.Set("User-Agent", c.lyricsUserAgent)
 	req.Header.Set("App-platform", "WebPlayer")
 	req.Header.Set("authorization", "Bearer "+tr.AccessToken)
 
-	resp, err := c.hc.Do(req)
+	hc := c.spotifyHTTPClient(c.hc.Timeout, c.insecureSpotifyTLS)
+	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -278,6 +398,11 @@ func (c *Client) GetLyrics(ctx context.Context, trackID string) (*LyricsResponse
 	}
 	if lr.Lyrics.Lines == nil {
 		return nil, &Error{Message: "spotify returned an invalid lyrics response"}
+	}
+
+	if c.lyricsCacheEnabled {
+		// Best-effort; don't fail the request if the cache write fails.
+		_ = writeLyricsCache(c.lyricsCacheDir, trackID, body)
 	}
 	return &lr, nil
 }

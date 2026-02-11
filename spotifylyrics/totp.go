@@ -38,4 +38,3 @@ func generateTOTP(serverTimeSeconds int64, secret string) (string, error) {
 	code := bin % mod
 	return fmt.Sprintf("%0*d", digits, code), nil
 }
-
