@@ -1,0 +1,8 @@
+upstream/
+
+.env
+
+*.exe
+*.out
+*.test
+*.prof
